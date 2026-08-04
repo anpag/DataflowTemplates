@@ -18,25 +18,25 @@ package com.google.cloud.teleport.v2.transforms;
 import com.google.api.services.bigquery.model.TableRow;
 import com.google.api.services.bigquery.model.TableSchema;
 import com.google.cloud.teleport.v2.utils.BigQueryAvroUtils;
+import java.io.Serializable;
+import java.util.Objects;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.beam.sdk.coders.Coder;
-import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.coders.SerializableCoder;
 import org.apache.beam.sdk.io.gcp.bigquery.DynamicDestinations;
 import org.apache.beam.sdk.io.gcp.bigquery.TableDestination;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
 
 public class BigQueryDynamicDestination
-    extends DynamicDestinations<KV<GenericRecord, TableRow>, String> {
+    extends DynamicDestinations<
+        KV<GenericRecord, TableRow>, BigQueryDynamicDestination.AvroSchemaDestination> {
 
-  private String projectName;
-
-  private String datasetName;
-
-  private String tableNamePrefix;
-
-  private boolean persistKafkaKey;
+  private final String projectName;
+  private final String datasetName;
+  private final String tableNamePrefix;
+  private final boolean persistKafkaKey;
 
   public static BigQueryDynamicDestination of(
       String projectName, String datasetName, String tableNamePrefix, boolean persistKafkaKey) {
@@ -53,13 +53,29 @@ public class BigQueryDynamicDestination
   }
 
   @Override
-  public String getDestination(ValueInSingleWindow<KV<GenericRecord, TableRow>> element) {
-    return element.getValue().getKey().getSchema().toString();
+  public AvroSchemaDestination getDestination(
+      ValueInSingleWindow<KV<GenericRecord, TableRow>> element) {
+    Schema schema = element.getValue().getKey().getSchema();
+    return new AvroSchemaDestination(getTableSpec(schema), schema.toString());
   }
 
   @Override
-  public TableDestination getTable(String schemaString) {
-    Schema schema = new Schema.Parser().parse(schemaString);
+  public TableDestination getTable(AvroSchemaDestination destination) {
+    return new TableDestination(destination.tableSpec, null);
+  }
+
+  @Override
+  public TableSchema getSchema(AvroSchemaDestination destination) {
+    Schema schema = new Schema.Parser().parse(destination.schemaString);
+    return BigQueryAvroUtils.convertAvroSchemaToTableSchema(schema, this.persistKafkaKey);
+  }
+
+  @Override
+  public Coder<AvroSchemaDestination> getDestinationCoder() {
+    return SerializableCoder.of(AvroSchemaDestination.class);
+  }
+
+  private String getTableSpec(Schema schema) {
     String sanitizedNamespace = BigQueryAvroUtils.sanitizeString(schema.getNamespace());
     String sanitizedName = BigQueryAvroUtils.sanitizeString(schema.getName());
 
@@ -68,18 +84,39 @@ public class BigQueryDynamicDestination
 
     String tableName =
         this.tableNamePrefix + (this.tableNamePrefix.isBlank() ? "" : "-") + bqQualifiedFullName;
-    String tableSpec = this.projectName + ":" + this.datasetName + "." + tableName;
-    return new TableDestination(tableSpec, null);
+    return this.projectName + ":" + this.datasetName + "." + tableName;
   }
 
-  @Override
-  public TableSchema getSchema(String schemaString) {
-    Schema schema = new Schema.Parser().parse(schemaString);
-    return BigQueryAvroUtils.convertAvroSchemaToTableSchema(schema, this.persistKafkaKey);
-  }
+  /**
+   * A destination that combines the table spec and the Avro schema.
+   *
+   * <p>The {@link #equals} and {@link #hashCode} methods are based on the table spec only. This
+   * allows BigQueryIO to reuse streams when the schema of a destination table changes.
+   */
+  public static class AvroSchemaDestination implements Serializable {
+    private final String tableSpec;
+    private final String schemaString;
 
-  @Override
-  public Coder<String> getDestinationCoder() {
-    return StringUtf8Coder.of();
+    public AvroSchemaDestination(String tableSpec, String schemaString) {
+      this.tableSpec = tableSpec;
+      this.schemaString = schemaString;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (o == null || getClass() != o.getClass()) {
+        return false;
+      }
+      AvroSchemaDestination that = (AvroSchemaDestination) o;
+      return tableSpec.equals(that.tableSpec);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(tableSpec);
+    }
   }
 }
